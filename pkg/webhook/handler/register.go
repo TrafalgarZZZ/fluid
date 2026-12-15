@@ -17,6 +17,10 @@ limitations under the License.
 package handler
 
 import (
+	"context"
+	"errors"
+	"net/http"
+
 	"github.com/fluid-cloudnative/fluid/pkg/common"
 	"github.com/fluid-cloudnative/fluid/pkg/webhook/handler/mutating"
 	"github.com/go-logr/logr"
@@ -45,13 +49,18 @@ func init() {
 }
 
 // Register registers the handlers to the manager
-func Register(mgr manager.Manager, log logr.Logger) {
+func Register(mgr manager.Manager, log logr.Logger, cacheReady func() bool) {
 	server := mgr.GetWebhookServer()
 	filterActiveHandlers()
 	for path, handler := range handlerMap {
 		decoder := admission.NewDecoder(mgr.GetScheme())
 		handler.Setup(mgr.GetClient(), mgr.GetAPIReader(), decoder)
-		server.Register(path, &webhook.Admission{Handler: handler})
+		server.Register(path, &webhook.Admission{Handler: admission.HandlerFunc(func(ctx context.Context, req admission.Request) admission.Response {
+			if !cacheReady() {
+				return admission.Errored(http.StatusServiceUnavailable, errors.New("webhook informer caches are still syncing"))
+			}
+			return handler.Handle(ctx, req)
+		})})
 		log.Info("Registered webhook handler", "path", path)
 	}
 }

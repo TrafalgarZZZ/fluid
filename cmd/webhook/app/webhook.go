@@ -162,13 +162,25 @@ func handle() {
 	}
 
 	// watch the WebhookConfiguration to patch it
+	// Pre-register only this informer so the manager syncs it before starting
+	// both the controller and the serial warmup for the admission resources.
+	if _, err := mgr.GetCache().GetInformer(context.Background(), &admissionregistrationv1.MutatingWebhookConfiguration{}, cache.BlockUntilSynced(false)); err != nil {
+		setupLog.Error(err, "register webhook configuration informer failed")
+		os.Exit(1)
+	}
 	if err = watch.SetupWatcherForWebhook(mgr, certBuilder, caCert); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "webhook")
 		os.Exit(1)
 	}
 
-	// register admission handlers
-	handler.Register(mgr, setupLog)
+	warmup := &webhookCacheWarmup{cache: mgr.GetCache()}
+	if err := mgr.Add(warmup); err != nil {
+		setupLog.Error(err, "register webhook cache warmup failed")
+		os.Exit(1)
+	}
+
+	// Requests reaching the HTTPS listener directly must not start informers early.
+	handler.Register(mgr, setupLog, warmup.synced.Load)
 
 	// register pod mutating handlers
 	err = plugins.RegisterMutatingHandlers(mgr.GetClient())
@@ -179,12 +191,7 @@ func handle() {
 
 	setupLog.Info("Register Handler")
 
-	cacheReady, err := registerWebhookInformers(context.Background(), mgr.GetCache())
-	if err != nil {
-		setupLog.Error(err, "register webhook informers failed")
-		os.Exit(1)
-	}
-	if err := mgr.AddReadyzCheck("cache-sync", cacheReady); err != nil {
+	if err := mgr.AddReadyzCheck("cache-sync", warmup.check); err != nil {
 		setupLog.Error(err, "register cache readiness check failed")
 		os.Exit(1)
 	}
