@@ -41,6 +41,7 @@ import (
 	"github.com/fluid-cloudnative/fluid/pkg/controllers"
 	"github.com/fluid-cloudnative/fluid/pkg/ctrl/watch"
 	"github.com/fluid-cloudnative/fluid/pkg/utils"
+	"github.com/fluid-cloudnative/fluid/pkg/utils/discovery"
 	fluidwebhook "github.com/fluid-cloudnative/fluid/pkg/webhook"
 	"github.com/fluid-cloudnative/fluid/pkg/webhook/handler"
 	"github.com/fluid-cloudnative/fluid/pkg/webhook/plugins"
@@ -162,25 +163,25 @@ func handle() {
 	}
 
 	// watch the WebhookConfiguration to patch it
-	// Pre-register only this informer so the manager syncs it before starting
-	// both the controller and the serial warmup for the admission resources.
-	if _, err := mgr.GetCache().GetInformer(context.Background(), &admissionregistrationv1.MutatingWebhookConfiguration{}, cache.BlockUntilSynced(false)); err != nil {
-		setupLog.Error(err, "register webhook configuration informer failed")
-		os.Exit(1)
-	}
 	if err = watch.SetupWatcherForWebhook(mgr, certBuilder, caCert); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "webhook")
 		os.Exit(1)
 	}
 
-	warmup := &webhookCacheWarmup{cache: mgr.GetCache()}
-	if err := mgr.Add(warmup); err != nil {
-		setupLog.Error(err, "register webhook cache warmup failed")
+	// Register the runtime informers the admission path reads through the cached client, but
+	// only for the runtime CRDs installed in the cluster: an informer can only be registered
+	// for a kind the API server serves, a missing CRD fails with "no matches for kind".
+	installedRuntimes := discovery.GetFluidDiscovery().InstalledRuntimeObjects(setupLog)
+
+	cacheReady, err := registerWebhookInformers(context.Background(), mgr.GetCache(), installedRuntimes)
+	if err != nil {
+		setupLog.Error(err, "register webhook informers failed")
 		os.Exit(1)
 	}
 
-	// Requests reaching the HTTPS listener directly must not start informers early.
-	handler.Register(mgr, setupLog, warmup.synced.Load)
+	// Readiness (AddReadyzCheck below) keeps admission traffic away until the informers
+	// have synced, so the handlers do not need to gate incoming requests themselves.
+	handler.Register(mgr, setupLog)
 
 	// register pod mutating handlers
 	err = plugins.RegisterMutatingHandlers(mgr.GetClient())
@@ -191,7 +192,7 @@ func handle() {
 
 	setupLog.Info("Register Handler")
 
-	if err := mgr.AddReadyzCheck("cache-sync", warmup.check); err != nil {
+	if err := mgr.AddReadyzCheck("cache-sync", cacheReady); err != nil {
 		setupLog.Error(err, "register cache readiness check failed")
 		os.Exit(1)
 	}

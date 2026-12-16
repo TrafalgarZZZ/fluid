@@ -3,11 +3,8 @@ package app
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"testing"
-	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -15,81 +12,74 @@ import (
 	datav1alpha1 "github.com/fluid-cloudnative/fluid/api/v1alpha1"
 )
 
-func TestWebhookWarmupWaitsForEachInformer(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	informers := &blockingInformers{started: make(chan client.Object), synced: make(chan struct{})}
-	warmup := &webhookCacheWarmup{cache: informers}
-	result := make(chan error, 1)
-	go func() { result <- warmup.Start(ctx) }()
-
-	for _, expected := range []client.Object{
-		&datav1alpha1.Dataset{},
-		&appsv1.DaemonSet{},
-		&corev1.PersistentVolumeClaim{},
-		&corev1.PersistentVolume{},
-		&corev1.ConfigMap{},
-	} {
-		select {
-		case actual := <-informers.started:
-			if reflect.TypeOf(actual) != reflect.TypeOf(expected) {
-				t.Fatalf("started informer for %T, want %T", actual, expected)
-			}
-		case err := <-result:
-			t.Fatalf("warmup ended before %T started: %v", expected, err)
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for %T", expected)
-		}
-		if err := warmup.check(nil); err == nil {
-			t.Fatalf("readiness passed before %T synced", expected)
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		case informers.synced <- struct{}{}:
-		}
-	}
-
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-	for warmup.check(nil) != nil {
-		select {
-		case unexpected := <-informers.started:
-			t.Fatalf("unexpected additional informer for %T", unexpected)
-		case <-ticker.C:
-		case <-ctx.Done():
-			t.Fatal("readiness did not pass after all informers synced")
-		}
-	}
-	cancel()
-	if err := <-result; err != nil {
+func TestWebhookReadinessWaitsForConfigMapInformer(t *testing.T) {
+	c := &startupInformers{configMap: &startupInformer{}}
+	ready, err := registerWebhookInformers(context.Background(), c, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := ready(nil); err == nil {
+		t.Fatal("readiness passed before the ConfigMap informer synced")
+	}
+	c.configMap.synced = true
+	if err := ready(nil); err != nil {
+		t.Fatalf("readiness failed after all startup informers synced: %v", err)
+	}
 }
 
-type blockingInformers struct {
+func TestWebhookRegistersOnlyInstalledRuntimeInformers(t *testing.T) {
+	c := &startupInformers{configMap: &startupInformer{synced: true}}
+
+	// Only alluxioruntime is installed in the cluster, so that is the only runtime
+	// informer the webhook may register.
+	ready, err := registerWebhookInformers(context.Background(), c, []client.Object{
+		&datav1alpha1.AlluxioRuntime{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ready(nil); err != nil {
+		t.Fatalf("readiness failed after all startup informers synced: %v", err)
+	}
+
+	var registeredRuntimes []string
+	for _, object := range c.registered {
+		if _, ok := object.(*datav1alpha1.Dataset); ok {
+			continue
+		}
+		if _, ok := object.(*datav1alpha1.AlluxioRuntime); ok {
+			registeredRuntimes = append(registeredRuntimes, fmt.Sprintf("%T", object))
+		}
+	}
+	if len(registeredRuntimes) != 1 {
+		t.Fatalf("registered runtime informers are %v, want exactly one AlluxioRuntime", registeredRuntimes)
+	}
+}
+
+type startupInformers struct {
 	cache.Informers
-	started chan client.Object
-	synced  chan struct{}
+	configMap  *startupInformer
+	registered []client.Object
 }
 
-func (c *blockingInformers) GetInformer(ctx context.Context, obj client.Object, opts ...cache.InformerGetOption) (cache.Informer, error) {
+func (c *startupInformers) GetInformer(_ context.Context, obj client.Object, opts ...cache.InformerGetOption) (cache.Informer, error) {
 	var options cache.InformerGetOptions
 	for _, opt := range opts {
 		opt(&options)
 	}
-	if options.BlockUntilSynced == nil || !*options.BlockUntilSynced {
-		return nil, fmt.Errorf("GetInformer for %T did not request a blocking sync", obj)
+	if options.BlockUntilSynced == nil || *options.BlockUntilSynced {
+		return nil, fmt.Errorf("registration must not wait for %T to sync", obj)
 	}
-	select {
-	case c.started <- obj:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	c.registered = append(c.registered, obj)
+	if _, ok := obj.(*corev1.ConfigMap); ok {
+		return c.configMap, nil
 	}
-	select {
-	case <-c.synced:
-		return nil, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	return &startupInformer{synced: true}, nil
 }
+
+type startupInformer struct {
+	cache.Informer
+	synced bool
+}
+
+func (i *startupInformer) HasSynced() bool { return i.synced }
